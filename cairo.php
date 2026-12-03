@@ -337,6 +337,8 @@ namespace Cairo {
     {
         /** @internal This context or one above it came from withTimeout() and friends. */
         public readonly bool $scoped;
+        /** @internal This context or one above it came from withoutCancel(): the end of its request is not its end. */
+        public readonly bool $free;
 
         /**
          * @internal
@@ -347,6 +349,7 @@ namespace Cairo {
             private readonly ?float $deadline,
             private readonly ?self $parent = null,
             private readonly bool $derived = false,
+            private readonly bool $detached = false,
         )
         {
         }
@@ -403,6 +406,22 @@ namespace Cairo {
          * run() too: the fiber is what ends, not that context.
          */
         public static function defer(callable $fn): void
+        {
+        }
+
+        /**
+         * @internal Run $fn when this context's fiber ends, after all that
+         * defer() queues there: for what an extension ends with a request
+         * (the transactions it left open), whichever of its fibers asks. A
+         * fiber that has ended (a task asks that outlived its request) runs
+         * it now.
+         */
+        public function atEnd(callable $fn): void
+        {
+        }
+
+        /** @internal whether finish() has run: the fiber of this context has ended */
+        public function finished(): bool
         {
         }
 
@@ -479,7 +498,7 @@ namespace Cairo {
         {
         }
 
-        /** @internal whether this context is $other or derives from it */
+        /** @internal whether this context is $other or derives from it, so that it ends when $other does */
         public function within(self $other): bool
         {
         }
@@ -514,6 +533,26 @@ namespace Cairo {
 
         /** A child context that ends when cancel() is called on it, or when this one ends. */
         public function withCancel(): self
+        {
+        }
+
+        /**
+         * A child context that does not end when this one does, for the
+         * cleanup that must still reach a server after a request was
+         * canceled or passed its deadline: giving back a lock, telling a
+         * peer goodbye. It ends $seconds from now, and keeps this one's
+         * values. Go's context.WithoutCancel(), with the time the cleanup
+         * may take:
+         * `$ctx->withoutCancel(2)->run(fn () => $lock->release())`.
+         *
+         * $seconds is the whole bound of what runs under it: the deadline
+         * of the request stops no code there, so keep it as short as the
+         * cleanup needs. A time that is not finite is refused. This is for
+         * what a `catch` or a `finally` does on the way out; the rest of
+         * the request's code is stopped at the request's deadline as
+         * before. PDO::rollBack() needs none: Cairo runs it so by itself.
+         */
+        public function withoutCancel(float $seconds): self
         {
         }
 
@@ -1064,6 +1103,41 @@ namespace Cairo\Http {
         }
 
         /**
+         * Compress the answers for the clients that accept it
+         * (Accept-Encoding). Go does it, for everything this server
+         * answers: the routes, the files of static(), publicDir() and
+         * sendfile(), and a stream piece by piece, each flush() ending one.
+         *
+         * $encodings are what an answer made for one request may be encoded
+         * with, in the server's order of preference: 'zstd', 'gzip', 'br'.
+         * Empty is zstd, then gzip, and Brotli where an answer is compressed
+         * once and sent many times (a route with cache()): Brotli makes the
+         * smallest answer and costs several times the CPU of the other two.
+         * A body shorter than $minBytes leaves as it is: it fits one packet
+         * already, and compressing costs CPU whatever the size. So does a
+         * body whose Content-Type is not in $types: media types, with one *
+         * for any run of characters ('text/*', 'application/*+json'). Empty
+         * is the text-like types (HTML, CSS, JavaScript, JSON, XML, SVG,
+         * fonts); a list replaces them.
+         * $levels by encoding: zstd 1 to 22 (1), br 0 to 11 (5), gzip 1 to 9
+         * (1). The fastest levels are the default for what is compressed at
+         * every request: a higher one costs much more CPU for a few percent.
+         *
+         * Never compressed: server-sent events, a part of a body (a Range
+         * request), an answer with a Content-Encoding of its own, and one
+         * with `Cache-Control: no-transform`. Send that header with a page
+         * that holds a secret next to text its client chose: the size of a
+         * compressed answer tells about both (BREACH).
+         *
+         * @param list<string> $encodings
+         * @param list<string> $types
+         * @param array<string, int> $levels
+         */
+        public function compress(array $encodings = [], int $minBytes = 1024, array $types = [], array $levels = []): static
+        {
+        }
+
+        /**
          * How many bytes of request bodies the server holds at once for
          * PHP, in memory and as uploaded files: 256 MiB unless this says
          * otherwise. A request that would pass it is answered 503 with
@@ -1188,7 +1262,9 @@ namespace Cairo\Http {
         {
         }
     }
+}
 
+namespace Cairo\Http {
     final class Request
     {
         public function __construct(private readonly array $event)
@@ -1289,7 +1365,9 @@ namespace Cairo\Http {
         {
         }
     }
+}
 
+namespace Cairo\Http {
     /**
      * A file from a multipart/form-data request. Its temporary file is removed
      * after the request unless moved with moveTo() (or move_uploaded_file()).
@@ -2609,6 +2687,99 @@ namespace Cairo {
          * @return array<string, true>
          */
         public static function registered(): array
+        {
+        }
+    }
+}
+
+namespace Cairo {
+    /**
+     * Its own values for the static properties of the app's classes, for
+     * code that was written for one app per process. A framework's booted
+     * app keeps state in statics: its container, its facades, what its
+     * packages remember. A thread that runs several booted apps side by
+     * side, one for each request in flight, gives each app a world, and
+     * runs each request in the world of its app:
+     *
+     *     $world = new World();
+     *     $app = $world->run(fn () => bootTheApp());          // once
+     *
+     *     $response = $world->run(fn () => $app->handle($request));   // each request
+     *
+     * Inside run() every static property of every class of the app and its
+     * packages holds this world's value, with no list of them: a class that
+     * is loaded later is included. A world starts with each static as its
+     * class declares it (as it was when the first World was made, for a
+     * class that was loaded by then), and keeps what its code sets from one
+     * run() to the next, as a worker process keeps it between requests. The
+     * async() tasks that the code starts run in its world too.
+     *
+     * Outside every world the statics hold the thread's own values: what
+     * they held when the first World was made, and what code outside every
+     * world has set since. Cairo's own classes and the statics of
+     * RequestLocal::register() are not part of a world; register those
+     * before the first World is made. A static variable of a function
+     * (static $x in its body) is not a static property: every world shares
+     * it. Needs PHP 8.2.
+     */
+    final class World
+    {
+        public function __construct()
+        {
+        }
+
+        /**
+         * One booted app for all the requests of a thread. From now on each
+         * world has its own values for the declared properties of $objects
+         * too, and starts with what they hold now, as it starts with what
+         * the statics held when the first World was made. A thread boots
+         * its app once, outside every world, keeps the app's objects, and
+         * runs each request in a world on that one app:
+         *
+         *     $app = bootTheApp();                 // once, outside every world
+         *     World::keep($theObjectsOfTheApp);
+         *
+         *     $response = $world->run(fn () => $app->handle($request));   // each request
+         *
+         * Hand it every object that the app leads to, through properties,
+         * arrays and statics: one that is left out is one object for all
+         * requests, with what the last of them set. So is what is no
+         * declared property: a dynamic property, what PHP's own collections
+         * hold (ArrayObject, SplObjectStorage, a WeakMap), a static variable
+         * of a function, a global. What must be the thread's (a pool, a
+         * cache) belongs there, or in an object that is not kept. Objects of
+         * PHP's own classes, enum cases and lazy objects are left as they
+         * are, and an object that is kept already is not kept again. A kept
+         * object lives as long as its thread.
+         *
+         * Call it outside every world: inside one it throws an Error.
+         * Returns how many values a world has now, the static properties
+         * and these: what moves when the thread goes on with another world.
+         *
+         * @param array<array-key, object> $objects
+         */
+        public static function keep(array $objects): int
+        {
+        }
+
+        public function __destruct()
+        {
+        }
+
+        /**
+         * Run $fn in this world and return what it returns. The code that
+         * called run() is back in its own world afterwards.
+         *
+         * @template T
+         * @param callable(): T $fn
+         * @return T
+         */
+        public function run(callable $fn): mixed
+        {
+        }
+
+        /** @return never */
+        public function __serialize(): array
         {
         }
     }
