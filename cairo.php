@@ -376,6 +376,8 @@ namespace Cairo {
      * thread: its deadline is a time that the thread's own waits watch.
      * When a fiber asks Go for an operation, the operation runs under the
      * Go context of its request, narrowed to this context's deadline.
+     *
+     * @method static self current() The context of the running code: its request's or its async() task's, or the one that run() has made current.
      */
     final class Context
     {
@@ -474,7 +476,8 @@ namespace Cairo {
         {
         }
 
-        public static function current(): self
+        /** @internal the context of code that is bound to none: outside every request, or in a fiber that the app made */
+        public static function background(): self
         {
         }
 
@@ -843,6 +846,16 @@ namespace Cairo {
         /** @internal */ public mixed $result = null;
         /** @internal */ public ?\Throwable $error = null;
         /** @internal @var list<\Fiber> */ public array $waiters = [];
+        /** @internal @var (callable(): mixed)|null what the task runs, until it has */ public mixed $job = null;
+        /** @internal the context its fiber is bound to, until it ends */ public ?Context $context = null;
+
+        /**
+         * @internal What the task's fiber runs. The task is the fiber's job
+         * itself: a closure around $job was about a tenth of a task's cost.
+         */
+        public function run(): void
+        {
+        }
     }
 
     /**
