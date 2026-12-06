@@ -330,6 +330,32 @@ namespace Cairo {
         {
         }
 
+        /**
+         * Declares a handler that the app's Go code calls by name, with
+         * cairo.Call(ctx, 'orders.paid', $in, &$out): a consumer of a queue
+         * or a timer that Go runs (cairo.OnStart) and whose work is PHP's.
+         *
+         *     $app->handle('orders.paid', function (array $order, Context $ctx): array {
+         *         return ['ok' => $orders->markPaid((int) $order['id'])];
+         *     });
+         *
+         * $handler is fn (array $args, Context $ctx): mixed. A call runs as
+         * a request does: in a fiber of its own, under a context that ends
+         * with the caller's, and it counts against maxInFlight(). What it
+         * returns goes back to Go as a copy. An exception fails the call:
+         * a Cairo\NativeException with its kind, anything else as "php"
+         * with its message, and its trace in the log.
+         *
+         * A name is lowercase words of letters, digits and underscores
+         * joined by dots, 64 bytes at most. Go reaches the handlers
+         * declared here and nothing else of the app's PHP.
+         *
+         * @param callable(array<mixed>, Context): mixed $handler
+         */
+        public function handle(string $name, callable $handler): static
+        {
+        }
+
         /** @internal */
         public function register(mixed $handler, string $route = ''): int
         {
@@ -2710,6 +2736,64 @@ namespace Cairo {
          * waiting fiber open a new one.
          */
         public function lost(): void
+        {
+        }
+    }
+}
+
+namespace Cairo {
+    /**
+     * Calls a native function: code in a compiled language that the app
+     * built into its cairo binary (Go's `cairo.Func` and `cairo.QuickFunc`).
+     *
+     *     $km = Native::call('geo.distance', ['from' => $a, 'to' => $b]);
+     *
+     * Only the functions the binary registered can be called, by the names
+     * they were registered under: `cairo funcs` lists them.
+     */
+    final class Native
+    {
+        /**
+         * Call the native function $name with $args and return its result.
+         *
+         * $args is read into the function's argument type by key, as JSON
+         * would be, and the result comes back as PHP values: a struct or a
+         * map is an array with string keys, a slice a list, bytes a string.
+         * No JSON text is made on the way, so a string may hold any bytes.
+         *
+         * A function that may wait runs in Go while this fiber is suspended,
+         * and the thread serves other requests meanwhile; it ends with the
+         * current context (a deadline, a client that left, cancel()), which
+         * then throws its own exception here. A quick function runs on this
+         * thread, which runs nothing else meanwhile: a call costs about half
+         * a microsecond around the function's own time and what its
+         * arguments take to cross.
+         *
+         * @param array<int|string, mixed> $args
+         *
+         * @throws NativeException the function failed (its `kind` says how), the arguments do not
+         *                         fit it (`arguments`), or no function has the name (`unknown`)
+         * @throws Context\ContextException the context ended while the function ran
+         */
+        public static function call(string $name, array $args = []): mixed
+        {
+        }
+    }
+
+    /**
+     * A call of a native function that failed. `kind` says how: one of
+     * Cairo's own kinds, or the one the function gave its error
+     * (`cairo.Error{Kind: "not_found"}` in Go).
+     *
+     * - `unknown`: the binary has no function of that name.
+     * - `arguments`: the arguments do not fit the function's.
+     * - `error`: the function returned an error that names no kind.
+     * - `internal`: the function panicked or its result could not cross;
+     *   the server's log has the detail.
+     */
+    final class NativeException extends \RuntimeException
+    {
+        public function __construct(public readonly string $kind, string $message, ?\Throwable $previous = null)
         {
         }
     }
