@@ -8,6 +8,22 @@
 declare(strict_types=1);
 
 namespace Cairo {
+    /** @internal what cairo.yml sets, on Cairo\App and its servers, which use this */
+    trait Configured
+    {
+        /**
+         * Whether cairo.yml sets what $setter sets, or on an App, for
+         * 'http' and 'grpc', whether it declares such a server (which
+         * http() and grpc() with no address return): for a framework's
+         * runner, which then leaves it to the file.
+         */
+        public function configured(string $setter): bool
+        {
+        }
+    }
+}
+
+namespace Cairo {
     /** @internal declare the limits on Cairo\App, which uses this */
     trait AppLimits
     {
@@ -64,8 +80,59 @@ namespace Cairo {
         {
         }
 
+        /**
+         * Time slices, in fiber mode: a request whose code has computed for
+         * $seconds without waiting (0.005 by default, 0.001 at least; a
+         * thread that waits for its CPU or sits in one call does not count
+         * as computing) gives way to the other requests of that thread, and
+         * goes on once they have had their turn, after $seconds at the
+         * latest. From then on, until it waits, its slices are a quarter
+         * of $seconds (0.001 at least): it has shown that it computes.
+         * Without them a request that computes for a second keeps every
+         * request that shares its thread waiting for that second. The code
+         * is not told: it goes on where it was, as after a wait. It gives
+         * way only where nothing but its own PHP code is under way, so not
+         * inside the comparison of a usort(), an autoloader, __get() or a
+         * file that include_once is running, not inside one long call of a
+         * C function, and not while an error handler that it set since its
+         * last wait is on; a slice that is over inside __get() or another
+         * call that PHP made by itself ends once that has returned (from
+         * PHP 8.4). Code that reads and then writes what the
+         * thread's requests share, and counts on no other request running
+         * in between, keeps its turn with Cairo\keepTurn(). 0 turns them
+         * off: a request then has its thread until it waits or ends.
+         * `cairo serve --time-slice` overrides it.
+         */
+        public function timeSlice(float $seconds): static
+        {
+        }
+
         /** @return array{int, int} maxRequests and maxMemory in bytes; 0 means no limit */
         public function recycleLimits(): array
+        {
+        }
+    }
+}
+
+namespace Cairo {
+    /** @internal declare the servers on Cairo\App, which uses this */
+    trait AppServers
+    {
+        /**
+         * An HTTP server on $listen (":8080", "127.0.0.1:8080"). The one
+         * cairo.yml declares on $listen, or with no $listen its first, is
+         * returned as the file set it up, for server.php to add its routes.
+         */
+        public function http(?string $listen = null): Http\Server
+        {
+        }
+
+        /**
+         * A gRPC server on $listen (":50051"). The one cairo.yml declares on
+         * $listen, or with no $listen its first, is returned as the file set
+         * it up, for server.php to add its services.
+         */
+        public function grpc(?string $listen = null): Grpc\Server
         {
         }
     }
@@ -75,6 +142,13 @@ namespace Cairo {
     final class App
     {
         use AppLimits;
+        use AppServers;
+        use Configured;
+
+        /** An App starts from what cairo.yml sets, when the server has one. */
+        public function __construct()
+        {
+        }
 
         /**
          * Number of PHP threads: 'auto' or a number. 'auto', the default,
@@ -365,14 +439,6 @@ namespace Cairo {
 
         /** @internal The threshold of detectBlocking() in seconds, 0: off. */
         public function blockingAfter(): float
-        {
-        }
-
-        public function http(string $listen): Http\Server
-        {
-        }
-
-        public function grpc(string $listen): Grpc\Server
         {
         }
 
@@ -963,6 +1029,26 @@ namespace Cairo {
     function sleep(float $seconds): void
     {
     }
+
+    /**
+     * Keeps the calling fiber's turn until it next waits: its time slice
+     * does not end before (App::timeSlice()), so no other request of the
+     * thread runs between here and that wait. For the few statements that
+     * read and then write something the thread's requests share (a static,
+     * an object that outlives the request) and count on running together:
+     *
+     *     Cairo\keepTurn();
+     *     if (!isset(self::$clients[$key])) {
+     *         self::$clients[$key] = new Client($key);
+     *     }
+     *
+     * Any wait ends it (a query, a sleep(), an await()). Code that goes on
+     * to compute for long holds its thread until then, as all code did
+     * before time slices.
+     */
+    function keepTurn(): void
+    {
+    }
 }
 
 namespace Cairo {
@@ -1085,34 +1171,40 @@ namespace Cairo\Http {
 
     final class Server
     {
-        /** @internal */
-        public function __construct(private readonly App $app, private readonly string $listen)
+        use \Cairo\Configured;
+
+        /**
+         * @internal
+         * @param list<array{0: string, 1: list<mixed>, 2: string}> $calls what cairo.yml sets of this server
+         */
+        public function __construct(private readonly App $app, private readonly string $listen, array $calls = [])
         {
         }
 
-        public function get(string $path, callable|array $handler): static
+        public function get(string $path, callable|array|GoRoute|RustRoute $handler): static
         {
         }
 
-        public function post(string $path, callable|array $handler): static
+        public function post(string $path, callable|array|GoRoute|RustRoute $handler): static
         {
         }
 
-        public function put(string $path, callable|array $handler): static
+        public function put(string $path, callable|array|GoRoute|RustRoute $handler): static
         {
         }
 
-        public function patch(string $path, callable|array $handler): static
+        public function patch(string $path, callable|array|GoRoute|RustRoute $handler): static
         {
         }
 
-        public function delete(string $path, callable|array $handler): static
+        public function delete(string $path, callable|array|GoRoute|RustRoute $handler): static
         {
         }
 
         /**
-         * @param callable|array{0:class-string,1:string} $handler a callable, or
-         *        [Controller::class, 'method'] (the controller is created once per thread)
+         * @param callable|array{0:class-string,1:string}|GoRoute|RustRoute $handler a callable,
+         *        [Controller::class, 'method'] (the controller is created once per thread),
+         *        or a handler compiled into the binary, named with its language
          */
         public function route(string $method, string $path, callable|array|object $handler): static
         {
@@ -1950,6 +2042,41 @@ namespace Cairo\Http {
 
 namespace Cairo\Http {
     /**
+     * The route is answered by the Go handler registered under $name with
+     * cairo.Route(), on Go's HTTP server: no PHP thread, no framework.
+     *
+     *     $http->get('/api/v1/chirps', new GoRoute('chirps.feed'));
+     *
+     * What Cairo does in Go runs around it (use(), metrics(), the timeout,
+     * compress(), post_max_size); what PHP does does not (a framework's
+     * middleware, sessions, authentication). A name that the binary has
+     * no Go route under stops the server before it listens; `cairo funcs`
+     * lists the routes. cache() and streamBody() do not apply.
+     */
+    final class GoRoute
+    {
+        public function __construct(public readonly string $name)
+        {
+        }
+    }
+
+    /**
+     * The route is answered by the Rust handler registered under $name with
+     * `route` in the cairo::module! of the binary's Rust library, as
+     * GoRoute is by a Go one.
+     *
+     *     $http->get('/api/v1/chirps/{chirp}', new RustRoute('chirps.show'));
+     */
+    final class RustRoute
+    {
+        public function __construct(public readonly string $name)
+        {
+        }
+    }
+}
+
+namespace Cairo\Http {
+    /**
      * The Mercure hub of an HTTP server, at /.well-known/mercure: browsers
      * subscribe to topics with an EventSource, and what is published to a
      * topic goes to all of its subscribers. PHP publishes with
@@ -2143,13 +2270,18 @@ namespace Cairo\Grpc {
 
     final class Server
     {
+        use \Cairo\Configured;
+
         /** Add Go-side middleware: requestId(), accessLog(), timeout(); see Cairo\Middleware. */
         public function use(\Cairo\Middleware $middleware): static
         {
         }
 
-        /** @internal */
-        public function __construct(private readonly App $app, private readonly string $listen)
+        /**
+         * @internal
+         * @param list<array{0: string, 1: list<mixed>, 2: string}> $calls what cairo.yml sets of this server
+         */
+        public function __construct(private readonly App $app, private readonly string $listen, array $calls = [])
         {
         }
 
